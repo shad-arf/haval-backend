@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\DolibarrRequestException;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\OrderResource;
 use App\Models\Order;
@@ -13,6 +14,7 @@ use App\Services\DolibarrOrderPusher;
 use App\Services\InvoicePdfRenderer;
 use App\Services\PricingEngine;
 use App\Support\SiteSettings;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -94,12 +96,13 @@ class AdminShopController extends Controller
                 'stock_quantity' => $stockQuantity,
                 'stock_status' => $this->pricing->stockStatus($stockQuantity),
                 'price' => $cost > 0 ? (int) $this->pricing->sellingPrice($this->pricing->costInUsd($cost), $override?->profit_percentage) : null,
-                'dealer_price' => $cost > 0 ? (int) $this->pricing->dealerPrice($this->pricing->costInUsd($cost), $override?->profit_percentage) : null,
+                'dealer_price' => $cost > 0 ? (int) $this->pricing->dealerPrice($this->pricing->costInUsd($cost), $override?->profit_percentage, $override?->dealer_profit_percentage) : null,
                 'sale_price' => $override?->sale_price,
                 // Admin only: lets the page flag a sale price below cost.
                 'cost_iqd' => $cost > 0 ? (int) round($this->pricing->costInUsd($cost) * $this->pricing->usdIqdRate()) : null,
                 'is_hidden' => $isHidden,
                 'profit_percentage' => $override?->profit_percentage,
+                'dealer_profit_percentage' => $override?->dealer_profit_percentage,
                 'display_name' => $override?->display_name,
                 'description' => $override?->description,
                 'storefront_visible' => $reason === null,
@@ -145,6 +148,7 @@ class AdminShopController extends Controller
         $data = $request->validate([
             'is_hidden' => ['sometimes', 'boolean'],
             'profit_percentage' => ['sometimes', 'nullable', 'numeric', 'between:0,1000'],
+            'dealer_profit_percentage' => ['sometimes', 'nullable', 'numeric', 'between:0,1000'],
             'sale_price' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:1000000000'],
             'display_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'description' => ['sometimes', 'nullable', 'string', 'max:5000'],
@@ -193,13 +197,14 @@ class AdminShopController extends Controller
             'stock_quantity' => $stockQuantity,
             'stock_status' => $this->pricing->stockStatus($stockQuantity),
             'price' => $cost > 0 ? (int) $this->pricing->sellingPrice($this->pricing->costInUsd($cost), $override?->profit_percentage) : null,
-            'dealer_price' => $cost > 0 ? (int) $this->pricing->dealerPrice($this->pricing->costInUsd($cost), $override?->profit_percentage) : null,
+            'dealer_price' => $cost > 0 ? (int) $this->pricing->dealerPrice($this->pricing->costInUsd($cost), $override?->profit_percentage, $override?->dealer_profit_percentage) : null,
             'sale_price' => $override?->sale_price,
             // Admin only: lets the page flag a sale price below cost.
             'cost_iqd' => $cost > 0 ? (int) round($this->pricing->costInUsd($cost) * $this->pricing->usdIqdRate()) : null,
             'has_cost' => $cost > 0,
             'is_hidden' => $isHidden,
             'profit_percentage' => $override?->profit_percentage,
+            'dealer_profit_percentage' => $override?->dealer_profit_percentage,
             'display_name' => $override?->display_name,
             'description' => $override?->description,
             'storefront_visible' => $reason === null,
@@ -400,6 +405,70 @@ class AdminShopController extends Controller
             'paid_revenue' => (int) Order::where('status', Order::STATUS_PAID)->sum('total'),
             'customer_accounts' => User::count(),
             'dealer_accounts' => User::where('role', 'dealer')->count(),
+        ]]);
+    }
+
+    public function brandPricing(Request $request): JsonResponse
+    {
+        if (! $this->authorized($request)) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+
+        try {
+            $brands = $this->dolibarr->brands();
+        } catch (DolibarrRequestException|ConnectionException) {
+            return response()->json(['message' => 'Could not load parts brands. Please try again.'], 503);
+        }
+        $settings = DB::table('shop_settings')->pluck('value', 'key');
+
+        return response()->json(['data' => array_map(static function (array $brand) use ($settings): array {
+            $profit = $settings->get('brand_profit_'.(int) $brand['id']);
+
+            return ['id' => (int) $brand['id'], 'name' => (string) $brand['label'], 'last_profit_percentage' => $profit === null ? null : (float) $profit, 'last_dealer_profit_percentage' => $settings->has('brand_dealer_profit_'.(int) $brand['id']) ? (float) $settings->get('brand_dealer_profit_'.(int) $brand['id']) : null];
+        }, $brands)]);
+    }
+
+    public function updateBrandPricing(Request $request, int $id): JsonResponse
+    {
+        if (! $this->authorized($request)) {
+            return response()->json(['message' => 'Forbidden.'], 403);
+        }
+        $data = $request->validate([
+            'profit_percentage' => ['required_without:dealer_profit_percentage', 'numeric', 'between:0,1000'],
+            'dealer_profit_percentage' => ['required_without:profit_percentage', 'numeric', 'between:0,1000'],
+        ]);
+
+        try {
+            $brand = collect($this->dolibarr->brands())->firstWhere('id', $id);
+            if ($brand === null) {
+                return response()->json(['message' => 'Parts brand not found.'], 404);
+            }
+            $ids = $this->dolibarr->brandProductIds($id);
+        } catch (DolibarrRequestException|ConnectionException) {
+            return response()->json(['message' => 'Could not load all brand products. No profit changes were saved. Please try again.'], 503);
+        }
+
+        DB::transaction(function () use ($ids, $id, $data): void {
+            $now = now();
+            foreach (array_chunk($ids, 250) as $chunk) {
+                ProductOverride::upsert(array_map(static fn (int $productId): array => [
+                    'erp_product_id' => $productId,
+                    ...$data,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ], $chunk), ['erp_product_id'], [...array_keys($data), 'updated_at']);
+            }
+            foreach ($data as $field => $value) {
+                $key = ($field === 'profit_percentage' ? 'brand_profit_' : 'brand_dealer_profit_').$id;
+                DB::table('shop_settings')->updateOrInsert(['key' => $key], [
+                    'value' => (string) $value, 'updated_at' => $now, 'created_at' => $now,
+                ]);
+            }
+        });
+
+        return response()->json(['data' => [
+            'id' => $id, 'name' => (string) $brand['label'],
+            ...array_map('floatval', $data), 'updated_products' => count($ids),
         ]]);
     }
 

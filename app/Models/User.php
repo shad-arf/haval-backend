@@ -48,10 +48,10 @@ class User extends Authenticatable
 
     /**
      * The profit this dealer is priced at, or null when they pay customer
-     * prices. Null override means the shop-wide dealer profit.
+     * prices. An account rate takes priority over the product rate and shop default.
      */
-    public function dealerProfit(PricingEngine $pricing): ?float
+    public function dealerProfit(PricingEngine $pricing, ?float $productDealerProfit = null): ?float
     {
-        return $this->hasDealerPricing() ? ($this->dealer_profit_percentage ?? $pricing->dealerProfitPercentage()) : null;
+        return $this->hasDealerPricing() ? ($this->dealer_profit_percentage ?? $productDealerProfit ?? $pricing->dealerProfitPercentage()) : null;
     }
 }

@@ -5,20 +5,29 @@ namespace App\Http\Controllers\Api;
 use App\Exceptions\DolibarrRequestException;
 use App\Http\Controllers\Controller;
 use App\Models\ProductOverride;
+use App\Services\CatalogImageSearch;
 use App\Services\DolibarrClient;
+use App\Services\OpenRouterCatalogSearch;
 use App\Services\PricingEngine;
+use App\Services\VehicleFitment;
+use Collator;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\RateLimiter;
 use RuntimeException;
 
 class ErpProductController extends Controller
 {
+    private const LOCALES = ['en' => 'en_US', 'ar' => 'ar_IQ', 'ku' => 'ku_IQ'];
+
     public function __construct(
         private readonly DolibarrClient $dolibarr,
         private readonly PricingEngine $pricing,
+        private readonly VehicleFitment $fitment,
+        private readonly OpenRouterCatalogSearch $aiSearch,
     ) {}
 
     public function health(): JsonResponse
@@ -36,46 +45,66 @@ class ErpProductController extends Controller
             'limit' => ['sometimes', 'integer', 'min:1', 'max:50'],
             'page' => ['sometimes', 'integer', 'min:0'],
             'brand' => ['sometimes', 'integer', 'min:1'],
-            'q' => ['sometimes', 'string', 'max:80', 'regex:/^[\p{L}\p{N} _.\-]+$/u'],
+            'car_make' => ['required_with:car_model,car_year', 'nullable', 'string', 'max:100'],
+            'car_model' => ['sometimes', 'required', 'string', 'max:800'],
+            'car_year' => ['sometimes', 'integer', 'min:1900', 'max:2100'],
+            'q' => $request->has('sort')
+                ? ['sometimes', 'string', 'max:80']
+                : ['sometimes', 'string', 'max:80', 'regex:/^[\p{L}\p{N} _.\-]+$/u'],
+            'sort' => ['sometimes', 'in:featured,name,price-asc,price-desc'],
+            'ai' => ['sometimes', 'boolean'],
         ]);
 
         $limit = (int) ($input['limit'] ?? 24);
         $page = (int) ($input['page'] ?? 0);
         $brandId = (int) ($input['brand'] ?? 0);
         $search = trim((string) ($input['q'] ?? ''));
+        $make = trim((string) ($input['car_make'] ?? ''));
+        $model = trim((string) ($input['car_model'] ?? ''));
+        $year = isset($input['car_year']) ? (int) $input['car_year'] : null;
 
-        return $this->respond(function () use ($request, $limit, $page, $brandId, $search): array {
-            // Dolibarr loads every product and its warehouse stock one by one,
-            // so a page costs it the better part of a second. Every visitor
-            // asks for the same first pages; a minute of staleness is fine for
-            // browsing because checkout re-reads the product from the ERP.
-            $products = Cache::remember(
-                sprintf('catalog.erp-page.%d.%d.%d.%s', $limit, $page, $brandId, md5($search)),
-                now()->addMinute(),
-                fn (): array => $this->dolibarr->products($limit, $page, $brandId, $search),
-            );
+        $sort = $input['sort'] ?? 'featured';
+        $useAi = $search !== '' && $request->boolean('ai');
 
-            $overrides = ProductOverride::whereIn('erp_product_id', array_map(static fn (array $product): int => (int) ($product['id'] ?? 0), $products))
-                ->get()
-                ->keyBy('erp_product_id');
-            $withPhotos = $this->dolibarr->productsWithPhotos(array_map(static fn (array $product): string => (string) ($product['ref'] ?? ''), $products));
+        return $this->respond(function () use ($request, $limit, $page, $brandId, $search, $make, $model, $year, $sort, $input, $useAi): array {
+            $alternatives = $useAi ? $this->aiSearch->terms($search, $request->ip() ?? 'unknown') : [];
+            if ($useAi || $sort !== 'featured' || ($search !== '' && isset($input['sort']))) {
+                [$catalog, $hasMore] = $this->rankedPage($limit, $page, $brandId, $search, $sort, $make, $model, $year, $alternatives);
+            } else {
+                // Dolibarr loads every product and its warehouse stock one by one,
+                // so a page costs it the better part of a second. Every visitor
+                // asks for the same first pages; a minute of staleness is fine for
+                // browsing because checkout re-reads the product from the ERP.
+                $products = Cache::remember(
+                    sprintf('catalog.erp-page.%d.%d.%d.%s', $limit, $page, $brandId, md5(json_encode([$search, $make, $model, $year]))),
+                    now()->addMinute(),
+                    fn (): array => $this->dolibarr->products($limit, $page, $brandId, $search, productIds: $make === '' ? null : $this->fitment->matchingIds($make, $model, $year)),
+                );
 
-            // The ERP query already excludes unpriceable and out-of-stock parts,
-            // but a product can still fail the rules locally when the ERP
-            // reports per-warehouse stock that disagrees with its cached total.
-            $catalog = [];
+                $overrides = ProductOverride::whereIn('erp_product_id', array_map(static fn (array $product): int => (int) ($product['id'] ?? 0), $products))
+                    ->get()
+                    ->keyBy('erp_product_id');
+                $withPhotos = $this->dolibarr->productsWithPhotos(array_map(static fn (array $product): string => (string) ($product['ref'] ?? ''), $products));
 
-            foreach ($products as $product) {
-                $entry = $this->catalogProduct($product, $overrides->get((int) ($product['id'] ?? 0)), $withPhotos[(string) ($product['ref'] ?? '')] ?? true);
+                // The ERP query already excludes unpriceable and out-of-stock parts,
+                // but a product can still fail the rules locally when the ERP
+                // reports per-warehouse stock that disagrees with its cached total.
+                $catalog = [];
 
-                if ($entry !== null) {
-                    $catalog[] = $entry;
+                foreach ($products as $product) {
+                    $entry = $this->catalogProduct($product, $overrides->get((int) ($product['id'] ?? 0)), $withPhotos[(string) ($product['ref'] ?? '')] ?? true);
+
+                    if ($entry !== null) {
+                        $catalog[] = $entry;
+                    }
                 }
-            }
 
-            // Parts with a photo lead the page; the sort is stable, so the
-            // ERP's newest-first order holds within each group.
-            usort($catalog, static fn (array $a, array $b): int => ($b['image_url'] !== null) <=> ($a['image_url'] !== null));
+                // Parts with a photo lead the page; the sort is stable, so the
+                // ERP's newest-first order holds within each group.
+                usort($catalog, static fn (array $a, array $b): int => ($b['image_url'] !== null) <=> ($a['image_url'] !== null));
+
+                $hasMore = count($products) === $limit;
+            }
 
             if ($search !== '' && $page === 0) {
                 DB::table('search_logs')->insert([
@@ -83,7 +112,7 @@ class ErpProductController extends Controller
                     'query' => $search,
                     'brand_id' => $brandId ?: null,
                     'result_count' => count($catalog),
-                    'has_more' => count($products) === $limit,
+                    'has_more' => $hasMore,
                     'results' => json_encode(array_map(static fn (array $item): array => array_intersect_key($item, array_flip(['id', 'ref', 'name'])), $catalog)),
                     'created_at' => now(),
                 ]);
@@ -93,16 +122,229 @@ class ErpProductController extends Controller
                 'data' => $catalog,
                 'page' => $page,
                 'limit' => $limit,
-                'has_more' => count($products) === $limit,
+                'has_more' => $hasMore,
                 'currency' => 'IQD',
+                ...($useAi ? ['ai_expanded' => $alternatives !== []] : []),
             ];
         });
     }
 
-    public function brands(): JsonResponse
+    /** @return array{0: list<array<string, mixed>>, 1: bool} */
+    private function rankedPage(int $limit, int $page, int $brandId, string $search, string $sort, string $make, string $model, ?int $year, array $alternatives): array
     {
-        return $this->respond(function (): array {
+        $products = $this->rankableProducts($brandId);
+
+        if ($make !== '') {
+            $products = array_intersect_key($products, array_fill_keys($this->fitment->matchingIds($make, $model, $year), true));
+        }
+
+        $overrides = ProductOverride::whereIn('erp_product_id', array_keys($products))->get()->keyBy('erp_product_id');
+        $term = self::searchText($search);
+        $partNumber = self::partNumber($term);
+        $alternatives = array_values(array_filter(array_unique(array_map(self::searchText(...), $alternatives)),
+            static fn (string $alternative): bool => $alternative !== '' && $alternative !== $term));
+        $ranked = [];
+
+        foreach ($products as $id => $product) {
+            $entry = $this->catalogProduct($product, $overrides->get($id));
+            if ($entry === null) {
+                continue;
+            }
+
+            $exact = $partNumber !== '' && $partNumber === self::partNumber($entry['ref']);
+            $rank = $exact ? 0 : 1;
+            if ($search !== '' && ! $exact) {
+                $names = [$entry['name'], $entry['label'], $entry['ref'], $product['note_public'] ?? ''];
+                foreach (self::LOCALES as $locale) {
+                    $names[] = $product['multilangs'][$locale]['label'] ?? '';
+                }
+                $names = array_map(self::searchText(...), $names);
+                $matches = static fn (string $phrase): bool => $phrase !== '' && array_any(
+                    $names,
+                    static fn (string $name): bool => str_contains($name, $phrase),
+                );
+                if (! $matches($term)) {
+                    if (! array_any($alternatives, $matches)) {
+                        continue;
+                    }
+                    $rank = 2;
+                }
+            }
+
+            $ranked[] = ['entry' => $entry, 'rank' => $rank];
+        }
+
+        $locale = $this->catalogLocale() ?? 'en_US';
+        $collator = $sort === 'name' && class_exists(Collator::class) ? new Collator($locale) : null;
+        $price = static fn (array $entry): float => $entry['dealer_price'] ?? $entry['sale_price'] ?? $entry['price'];
+        usort($ranked, static function (array $a, array $b) use ($sort, $collator, $price): int {
+            $left = $a['entry'];
+            $right = $b['entry'];
+
+            return match ($sort) {
+                'name' => ($collator?->compare($left['name'], $right['name']) ?: strnatcasecmp($left['name'], $right['name'])),
+                'price-asc' => $price($left) <=> $price($right),
+                'price-desc' => $price($right) <=> $price($left),
+                default => $a['rank'] <=> $b['rank'],
+            } ?: ($right['id'] <=> $left['id']);
+        });
+
+        $total = count($ranked);
+        if ($page > intdiv($total, $limit)) {
+            return [[], false];
+        }
+
+        $catalog = array_column(array_slice($ranked, $page * $limit, $limit), 'entry');
+        $photos = $this->dolibarr->productsWithPhotos(array_column($catalog, 'ref'));
+        foreach ($catalog as &$entry) {
+            if (! ($photos[$entry['ref']] ?? true)) {
+                $entry['image_url'] = $entry['image_full_url'] = null;
+            }
+        }
+        unset($entry);
+
+        return [$catalog, ($page + 1) * $limit < $total];
+    }
+
+    private function rankableProducts(int $brandId): array
+    {
+        return Cache::remember('catalog.ranked-products.v1.'.$brandId, now()->addMinute(), function () use ($brandId): array {
+            $products = [];
+            $batchSize = 200;
+            for ($page = 0; ; $page++) {
+                $batch = $this->dolibarr->products(
+                    $batchSize, $page, $brandId,
+                    properties: 'id,ref,label,description,note_public,cost_price,cost,pmp,stock,stock_reel,stock_physique,stock_warehouse,status,array_options,multilangs',
+                );
+                foreach ($batch as $product) {
+                    $id = (int) $product['id'];
+                    if (isset($products[$id])) {
+                        throw new DolibarrRequestException(502, 'Catalog changed during pagination.');
+                    }
+                    $products[$id] = $product;
+                }
+                if (count($batch) < $batchSize) {
+                    return $products;
+                }
+            }
+        });
+    }
+
+    public function searchByImage(Request $request, CatalogImageSearch $images): JsonResponse
+    {
+        $input = $request->validate([
+            'image' => ['required', 'file', 'mimes:jpg,jpeg,png,webp', 'max:8192', 'dimensions:max_width=5000,max_height=5000'],
+            'brand' => ['sometimes', 'integer', 'min:1'],
+            'car_make' => ['required_with:car_model,car_year', 'nullable', 'string', 'max:100'],
+            'car_model' => ['sometimes', 'required', 'string', 'max:800'],
+            'car_year' => ['sometimes', 'integer', 'min:1900', 'max:2100'],
+        ]);
+
+        if (! glob($images->directory().'/*.json')) {
+            return response()->json(['code' => 'image_index_unavailable'], 503);
+        }
+
+        $jpeg = $images->thumbnail($input['image']->get());
+        if ($jpeg === null) {
+            return response()->json(['code' => 'invalid_image'], 422);
+        }
+
+        if (! RateLimiter::attempt('catalog.image.global', 30, static fn () => true)) {
+            return response()->json(['code' => 'image_search_busy'], 429);
+        }
+
+        return $this->respond(function () use ($images, $input, $jpeg): array|JsonResponse {
+            try {
+                $embedding = $images->embed($jpeg);
+            } catch (RuntimeException|ConnectionException) {
+                return response()->json(['code' => 'image_search_unavailable'], 503);
+            }
+
+            $products = $this->rankableProducts((int) ($input['brand'] ?? 0));
+            $make = trim($input['car_make'] ?? '');
+            if ($make !== '') {
+                $ids = $this->fitment->matchingIds($make, trim($input['car_model'] ?? ''), isset($input['car_year']) ? (int) $input['car_year'] : null);
+                $products = array_intersect_key($products, array_fill_keys($ids, true));
+            }
+            $matches = $images->nearest($embedding, array_column($products, 'ref', 'id'));
+            $overrides = ProductOverride::whereIntegerInRaw('erp_product_id', array_keys($matches))->get()->keyBy('erp_product_id');
+            $results = [];
+            foreach (array_keys($matches) as $id) {
+                $entry = $this->catalogProduct($products[$id], $overrides->get($id));
+                if ($entry !== null && $entry['is_sellable']) {
+                    $results[] = $entry;
+                }
+                if (count($results) === 24) {
+                    break;
+                }
+            }
+
+            return ['data' => $results];
+        });
+    }
+
+    private static function searchText(string $value): string
+    {
+        $value = preg_replace('/[\x{0640}\x{064B}-\x{065F}\x{0670}]/u', '', $value) ?? $value;
+
+        return mb_strtolower(trim(preg_replace('/\s+/u', ' ', $value) ?? $value));
+    }
+
+    private static function partNumber(string $value): string
+    {
+        if (! preg_match('~^[a-z0-9 ./_-]+$~iD', $value)) {
+            return '';
+        }
+
+        return preg_replace('/[^a-z0-9]/', '', strtolower($value)) ?? '';
+    }
+
+    private function catalogLocale(): ?string
+    {
+        $language = request()->query('locale');
+
+        return is_string($language) ? (self::LOCALES[$language] ?? null) : null;
+    }
+
+    public function vehicleFilters(Request $request): JsonResponse
+    {
+        $input = $request->validate([
+            'brand' => ['sometimes', 'integer', 'min:1'],
+            'car_make' => ['required_with:car_model', 'nullable', 'string', 'max:100'],
+            'car_model' => ['sometimes', 'required', 'string', 'max:800'],
+        ]);
+
+        return $this->respond(fn (): array => $this->fitment->options(
+            trim((string) ($input['car_make'] ?? '')),
+            trim((string) ($input['car_model'] ?? '')),
+            (int) ($input['brand'] ?? 0),
+        ));
+    }
+
+    public function brands(Request $request): JsonResponse
+    {
+        $input = $request->validate([
+            'car_make' => ['sometimes', 'required', 'string', 'max:100'],
+        ]);
+        $make = mb_strtoupper(trim((string) ($input['car_make'] ?? '')));
+
+        return $this->respond(function () use ($make): array {
             $brands = $this->dolibarr->brands();
+
+            if ($make !== '') {
+                $brands = Cache::remember('catalog.make-brands.v1.'.md5($make), now()->addMinute(), function () use ($brands, $make): array {
+                    $ids = $this->fitment->matchingIds($make);
+                    if ($ids === []) {
+                        return [];
+                    }
+
+                    return array_values(array_filter($brands, fn (array $brand): bool => $this->dolibarr->products(
+                        limit: 1,
+                        brandId: (int) $brand['id'],
+                        productIds: $ids,
+                    ) !== []));
+                });
+            }
 
             return [
                 'data' => array_map(static fn (array $brand): array => [
@@ -138,18 +380,18 @@ class ErpProductController extends Controller
      * @return array<string, mixed>|null
      */
     /**
-     * The signed-in dealer's profit, looked up once per request. Kept on the
+     * The signed-in dealer account, looked up once per request. Kept on the
      * request rather than the controller, which Laravel reuses across requests.
      */
-    private function dealerProfit(): ?float
+    private function dealerProfit(?float $productDealerProfit = null): ?float
     {
         $request = request();
 
-        if (! $request->attributes->has('dealer_profit')) {
-            $request->attributes->set('dealer_profit', AccountController::user($request)?->dealerProfit($this->pricing));
+        if (! $request->attributes->has('dealer_account')) {
+            $request->attributes->set('dealer_account', AccountController::user($request));
         }
 
-        return $request->attributes->get('dealer_profit');
+        return $request->attributes->get('dealer_account')?->dealerProfit($this->pricing, $productDealerProfit);
     }
 
     private function catalogProduct(array $product, ?ProductOverride $override, bool $hasPhoto = true): ?array
@@ -169,17 +411,25 @@ class ErpProductController extends Controller
         $price = $this->pricing->sellingPrice($costUsd, $override?->profit_percentage);
         // Only a signed-in dealer is told their price; the response is
         // private (no shared cache), so it never reaches anyone else.
-        $dealerProfit = $this->dealerProfit();
+        $dealerProfit = $this->dealerProfit($override?->dealer_profit_percentage);
         $ref = (string) ($product['ref'] ?? '');
         $description = trim(strip_tags((string) ($product['description'] ?? '')));
         $shortDescription = trim(strip_tags((string) ($product['note_public'] ?? '')));
+        $translation = $product['multilangs'][$this->catalogLocale() ?? ''] ?? [];
+        $label = trim(strip_tags((string) ($translation['label'] ?? ''))) ?: (string) ($product['label'] ?? '');
+        $localizedDescription = trim(strip_tags((string) ($translation['description'] ?? ''))) ?: $description;
 
         return [
             'id' => (int) ($product['id'] ?? 0),
             'ref' => $ref,
-            'name' => $override?->display_name ?: self::displayName($ref, (string) ($product['label'] ?? ''), $shortDescription, $description),
-            'description' => $override?->description ?? $description,
+            'label' => trim((string) ($product['label'] ?? '')) ?: $ref,
+            'name' => $override?->display_name ?: self::displayName($ref, $label, $shortDescription, $localizedDescription),
+            'description' => $override?->description ?? $localizedDescription,
             'short_description' => $shortDescription,
+            'car_make' => (string) ($product['array_options']['options_car_brand'] ?? ''),
+            'car_model' => (string) ($product['array_options']['options_car_model'] ?? ''),
+            'car_year' => (string) ($product['array_options']['options_car_year'] ?? ''),
+            'car_applications' => (string) ($product['array_options']['options_car_applications'] ?? ''),
             // The regular price, struck through whenever a sale or dealer price is lower.
             'price' => $price,
             'sale_price' => $this->pricing->activeSalePrice($override?->sale_price, $price),
@@ -237,6 +487,22 @@ class ErpProductController extends Controller
 
             if ($product === null) {
                 return response()->json(['message' => 'Product not found.'], 404);
+            }
+
+            $product['parts_brands'] = [];
+            try {
+                foreach ($this->dolibarr->productBrands($product['id']) as $brand) {
+                    if (! is_array($brand) || (int) ($brand['id'] ?? 0) <= 0 || trim((string) ($brand['label'] ?? '')) === '') {
+                        continue;
+                    }
+                    $product['parts_brands'][] = [
+                        'id' => (int) $brand['id'],
+                        'name' => (string) $brand['label'],
+                        'image_url' => route('brands.image', ['id' => (int) $brand['id']], false),
+                    ];
+                }
+            } catch (DolibarrRequestException|ConnectionException $exception) {
+                report($exception);
             }
 
             return $product;

@@ -3,8 +3,10 @@
 namespace Tests\Feature;
 
 use App\Models\Order;
+use App\Models\ProductOverride;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -60,6 +62,130 @@ class AdminShopTest extends TestCase
             'action' => 'confirm_cash_delivery',
         ])->assertUnprocessable();
         $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => Order::STATUS_PENDING]);
+    }
+
+    public function test_brand_profit_is_admin_only(): void
+    {
+        Http::preventStrayRequests();
+        $this->getJson('/api/admin/brand-pricing')->assertForbidden();
+        $this->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 40])->assertForbidden();
+        User::factory()->create(['role' => 'dealer', 'api_token_hash' => hash('sha256', 'dealer-token')]);
+        $this->withToken('dealer-token')->getJson('/api/admin/brand-pricing')->assertForbidden();
+        $this->withToken('dealer-token')->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 40])->assertForbidden();
+        Http::assertNothingSent();
+    }
+
+    public function test_brand_profit_updates_every_page_and_preserves_unrelated_settings(): void
+    {
+        config()->set('dolibarr.url', 'http://erp.test/api/index.php');
+        config()->set('dolibarr.key', 'test-key');
+        config()->set('shop.usd_iqd_rate', 1000);
+        config()->set('shop.rounding_increment', 100);
+        config()->set('shop.profit_percentage', 25);
+        config()->set('shop.cost_currency', 'USD');
+        $original = ProductOverride::factory()->create([
+            'erp_product_id' => 1, 'profit_percentage' => 80,
+            'display_name' => 'Custom name', 'description' => 'Custom description',
+            'is_hidden' => true, 'sale_price' => 9000,
+        ]);
+        ProductOverride::factory()->create(['erp_product_id' => 999, 'profit_percentage' => 70]);
+        Http::fake([
+            'erp.test/api/index.php/categories*' => Http::response([['id' => '10', 'label' => 'ETS'], ['id' => '11', 'label' => 'FBK']]),
+            'erp.test/api/index.php/products/2*' => Http::response(['id' => 2, 'ref' => 'P2', 'label' => 'Part', 'cost_price' => 10, 'stock_reel' => 8, 'status' => 1]),
+            'erp.test/api/index.php/products?*' => function (Request $request) {
+                $query = $request->data();
+                $this->assertSame(10, (int) $query['category']);
+                $this->assertSame(1, (int) $query['mode']);
+                $this->assertArrayNotHasKey('sqlfilters', $query);
+                $this->assertSame('ASC', $query['sortorder']);
+                $ids = (int) $query['page'] === 0 ? range(1, 250) : range(251, 253);
+
+                return Http::response(array_map(static fn (int $id): array => ['id' => $id], $ids));
+            },
+        ]);
+        $token = $this->adminToken();
+        $this->withToken($token)->getJson('/api/admin/brand-pricing')->assertOk()->assertJsonPath('data.0.last_profit_percentage', null);
+        $this->getJson('/api/products/2')->assertOk()->assertJsonPath('price', 12500);
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 45])
+            ->assertOk()->assertJsonPath('data.updated_products', 253)->assertJsonPath('data.name', 'ETS');
+        $this->assertSame(253, ProductOverride::where('profit_percentage', 45)->count());
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 999, 'profit_percentage' => 70]);
+        $original->refresh();
+        $this->assertSame('Custom name', $original->display_name);
+        $this->assertSame('Custom description', $original->description);
+        $this->assertTrue($original->is_hidden);
+        $this->assertSame(9000, $original->sale_price);
+        $this->withToken($token)->getJson('/api/admin/brand-pricing')->assertOk()
+            ->assertJsonPath('data.0.last_profit_percentage', 45)->assertJsonPath('data.1.last_profit_percentage', null);
+        $this->getJson('/api/products/2')->assertOk()->assertJsonPath('price', 14500);
+        $this->assertDatabaseMissing('shop_settings', ['key' => 'profit_percentage']);
+    }
+
+    public function test_brand_profit_aborts_without_changes_if_a_later_erp_page_fails(): void
+    {
+        config()->set('dolibarr.url', 'http://erp.test/api/index.php');
+        config()->set('dolibarr.key', 'test-key');
+        ProductOverride::factory()->create(['erp_product_id' => 1, 'profit_percentage' => 20]);
+        Http::fake([
+            'erp.test/api/index.php/categories*' => Http::response([['id' => '10', 'label' => 'ETS']]),
+            'erp.test/api/index.php/products*' => fn (Request $request) => (int) $request->data()['page'] === 0
+                ? Http::response(array_map(static fn (int $id): array => ['id' => $id], range(1, 250)))
+                : Http::response(['error' => 'Unavailable'], 500),
+        ]);
+        $this->withToken($this->adminToken())->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 45])->assertStatus(503);
+        $this->assertDatabaseCount('product_overrides', 1);
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 1, 'profit_percentage' => 20]);
+        $this->assertDatabaseMissing('shop_settings', ['key' => 'brand_profit_10']);
+    }
+
+    public function test_brand_profit_validates_percentages_and_brand_membership(): void
+    {
+        config()->set('dolibarr.url', 'http://erp.test/api/index.php');
+        config()->set('dolibarr.key', 'test-key');
+        Http::fake(['erp.test/*' => Http::response([['id' => '10', 'label' => 'ETS']])]);
+        $token = $this->adminToken();
+        foreach ([-1, 1001, 'invalid', null] as $profit) {
+            $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => $profit])->assertUnprocessable();
+        }
+        Http::assertNothingSent();
+        $this->withToken($token)->patchJson('/api/admin/brands/999/pricing', ['profit_percentage' => 40])->assertNotFound();
+        $this->assertDatabaseCount('product_overrides', 0);
+    }
+
+    public function test_brand_customer_and_dealer_profits_can_be_applied_independently(): void
+    {
+        config()->set('dolibarr.url', 'http://erp.test/api/index.php');
+        config()->set('dolibarr.key', 'test-key');
+        Http::fake([
+            'erp.test/api/index.php/categories*' => Http::response([['id' => '10', 'label' => 'ETS']]),
+            'erp.test/api/index.php/products*' => Http::response([['id' => 42]]),
+        ]);
+        $token = $this->adminToken();
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 40, 'dealer_profit_percentage' => 15])
+            ->assertOk()->assertJsonPath('data.updated_products', 1);
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 42, 'profit_percentage' => 40, 'dealer_profit_percentage' => 15]);
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['dealer_profit_percentage' => 0])->assertOk();
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 42, 'profit_percentage' => 40, 'dealer_profit_percentage' => 0]);
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 50])->assertOk();
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 42, 'profit_percentage' => 50, 'dealer_profit_percentage' => 0]);
+        $this->withToken($token)->getJson('/api/admin/brand-pricing')->assertOk()
+            ->assertJsonPath('data.0.last_profit_percentage', 50)->assertJsonPath('data.0.last_dealer_profit_percentage', 0);
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', [])->assertUnprocessable();
+        $this->withToken($token)->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 60, 'dealer_profit_percentage' => -1])->assertUnprocessable();
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 42, 'profit_percentage' => 50, 'dealer_profit_percentage' => 0]);
+    }
+
+    public function test_zero_profit_is_valid_for_a_parts_brand(): void
+    {
+        config()->set('dolibarr.url', 'http://erp.test/api/index.php');
+        config()->set('dolibarr.key', 'test-key');
+        Http::fake([
+            'erp.test/api/index.php/categories*' => Http::response([['id' => '10', 'label' => 'ETS']]),
+            'erp.test/api/index.php/products*' => Http::response([['id' => 42, 'status' => 0, 'stock_reel' => 0]]),
+        ]);
+        $this->withToken($this->adminToken())->patchJson('/api/admin/brands/10/pricing', ['profit_percentage' => 0])
+            ->assertOk()->assertJsonPath('data.updated_products', 1);
+        $this->assertDatabaseHas('product_overrides', ['erp_product_id' => 42, 'profit_percentage' => 0]);
     }
 
     public function test_admin_pricing_settings_change_storefront_price(): void

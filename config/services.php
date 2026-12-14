@@ -14,6 +14,12 @@ return [
     |
     */
 
+    'openrouter' => [
+        'key' => env('OPENROUTER_API_KEY'),
+        'model' => env('OPENROUTER_SEARCH_MODEL'),
+        'image_model' => env('OPENROUTER_IMAGE_MODEL', 'google/gemini-embedding-2'),
+    ],
+
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],

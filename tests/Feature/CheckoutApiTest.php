@@ -124,6 +124,29 @@ class CheckoutApiTest extends TestCase
         $this->assertDatabaseHas('orders', ['user_id' => $dealer->id, 'total' => 37500]);
     }
 
+    public function test_brand_dealer_profit_is_used_in_catalog_and_checkout(): void
+    {
+        $this->dealerPricingSetup();
+        ProductOverride::create(['erp_product_id' => 19902, 'dealer_profit_percentage' => 10]);
+        User::factory()->create(['role' => 'dealer', 'dealer_profit_percentage' => null, 'api_token_hash' => hash('sha256', 'brand-dealer')]);
+
+        $this->getJson('/api/products/19902')->assertOk()->assertJsonPath('price', 22500)->assertJsonPath('dealer_price', null);
+        $this->withToken('brand-dealer')->getJson('/api/products/19902')->assertOk()->assertJsonPath('dealer_price', 16500);
+        $this->withToken('brand-dealer')->postJson('/api/checkout', $this->checkoutPayload())->assertCreated()
+            ->assertJsonPath('data.items.0.unit_price', 16500)->assertJsonPath('data.total', 33000);
+    }
+
+    public function test_personal_dealer_rate_takes_priority_over_brand_rate(): void
+    {
+        $this->dealerPricingSetup();
+        ProductOverride::create(['erp_product_id' => 19902, 'dealer_profit_percentage' => 10]);
+        User::factory()->create(['role' => 'dealer', 'dealer_profit_percentage' => 20, 'api_token_hash' => hash('sha256', 'personal-dealer')]);
+
+        $this->withToken('personal-dealer')->getJson('/api/products/19902')->assertOk()->assertJsonPath('dealer_price', 18000);
+        $this->withToken('personal-dealer')->postJson('/api/checkout', $this->checkoutPayload())->assertCreated()
+            ->assertJsonPath('data.items.0.unit_price', 18000);
+    }
+
     public function test_a_dealers_own_profit_overrides_the_default(): void
     {
         $this->dealerPricingSetup();

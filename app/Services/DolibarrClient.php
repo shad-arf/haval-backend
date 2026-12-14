@@ -29,7 +29,12 @@ class DolibarrClient
         string $search = '',
         bool $requireCost = true,
         bool $requireStock = true,
+        ?array $productIds = null,
+        string $properties = '',
     ): array {
+        if ($productIds === []) {
+            return [];
+        }
         $query = [
             'limit' => $limit,
             'page' => $page,
@@ -39,11 +44,19 @@ class DolibarrClient
             'includestockdata' => 1,
         ];
 
+        if ($properties !== '') {
+            $query['properties'] = $properties;
+        }
+
         if ($brandId > 0) {
             $query['category'] = $brandId;
         }
 
         $filters = [];
+
+        if ($productIds !== null) {
+            $filters[] = '(t.rowid:in:'.implode(',', array_map('intval', $productIds)).')';
+        }
 
         if ($requireCost) {
             $filters[] = '(t.cost_price:>:0)';
@@ -63,6 +76,54 @@ class DolibarrClient
         }
 
         return $this->get('products', $query);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function vehicleProducts(int $page, int $brandId = 0): array
+    {
+        $query = [
+            'limit' => 250,
+            'page' => $page,
+            'mode' => 1,
+            'sortfield' => 't.rowid',
+            'sortorder' => 'DESC',
+            'includestockdata' => 0,
+            'properties' => 'id,array_options',
+            'sqlfilters' => '(t.cost_price:>:0) and (t.stock:>:0) and (ef.car_brand:isnot:null)',
+        ];
+
+        if ($brandId > 0) {
+            $query['category'] = $brandId;
+        }
+
+        return $this->get('products', $query);
+    }
+
+    /** @return array<int, int> */
+    public function brandProductIds(int $brandId): array
+    {
+        $ids = [];
+        $page = 0;
+        do {
+            $products = $this->get('products', [
+                'category' => $brandId,
+                'mode' => 1,
+                'limit' => 250,
+                'page' => $page++,
+                'sortfield' => 't.rowid',
+                'sortorder' => 'ASC',
+                'properties' => 'id',
+            ]);
+            foreach ($products as $product) {
+                $id = (int) ($product['id'] ?? 0);
+                if ($id <= 0 || isset($ids[$id])) {
+                    throw new DolibarrRequestException(502, 'Invalid or repeated product in brand listing.');
+                }
+                $ids[$id] = $id;
+            }
+        } while (count($products) === 250);
+
+        return array_values($ids);
     }
 
     /**
@@ -107,6 +168,12 @@ class DolibarrClient
             'type' => 'product',
             'limit' => 100,
         ]));
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function productBrands(int $id): array
+    {
+        return Cache::remember('dolibarr.product-brands.'.$id, now()->addMinute(), fn (): array => $this->get('products/'.$id.'/categories'));
     }
 
     /**

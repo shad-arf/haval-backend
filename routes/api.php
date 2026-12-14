@@ -32,6 +32,8 @@ Route::get('/admin/orders/{order:reference}/invoice', [AdminShopController::clas
 Route::post('/admin/orders/{order:reference}/sync-erp', [AdminShopController::class, 'retryErpSync']);
 Route::post('/admin/orders/{order:reference}/returns', [AdminShopController::class, 'createReturn']);
 Route::get('/admin/settings', [AdminShopController::class, 'settings']);
+Route::get('/admin/brand-pricing', [AdminShopController::class, 'brandPricing']);
+Route::patch('/admin/brands/{id}/pricing', [AdminShopController::class, 'updateBrandPricing'])->whereNumber('id');
 Route::patch('/admin/settings', [AdminShopController::class, 'updateSettings']);
 
 // Site content — public read of contact info and homepage copy.
@@ -43,7 +45,9 @@ Route::get('/brands', [ErpProductController::class, 'brands']);
 Route::get('/brands/{id}/image', [ProductImageController::class, 'brand'])
     ->name('brands.image')
     ->whereNumber('id');
+Route::get('/vehicle-filters', [ErpProductController::class, 'vehicleFilters']);
 Route::get('/products', [ErpProductController::class, 'index']);
+Route::post('/products/image-search', [ErpProductController::class, 'searchByImage'])->middleware('throttle:6,1');
 Route::get('/products/ref/{ref}', [ErpProductController::class, 'byRef']);
 Route::get('/products/{id}', [ErpProductController::class, 'show'])->whereNumber('id');
 

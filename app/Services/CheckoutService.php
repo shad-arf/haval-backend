@@ -35,7 +35,7 @@ class CheckoutService
     {
         // A dealer is priced up from cost at the dealer profit, not discounted
         // down from the customer price — see PricingEngine::dealerPrice.
-        $priced = $this->priceLines($lines, $account?->dealerProfit($this->pricing));
+        $priced = $this->priceLines($lines, $account);
 
         if ($priced === []) {
             throw new CheckoutException('Your cart is empty.');
@@ -76,7 +76,7 @@ class CheckoutService
      *
      * @throws CheckoutException
      */
-    private function priceLines(array $lines, ?float $dealerProfit = null): array
+    private function priceLines(array $lines, ?User $account = null): array
     {
         $priced = [];
         $unavailable = [];
@@ -124,7 +124,7 @@ class CheckoutService
                 ));
             }
 
-            $unitPrice = $this->pricing->payablePrice($this->pricing->costInUsd($cost), $override?->profit_percentage, $override?->sale_price, $dealerProfit);
+            $unitPrice = $this->pricing->payablePrice($this->pricing->costInUsd($cost), $override?->profit_percentage, $override?->sale_price, $account?->dealerProfit($this->pricing, $override?->dealer_profit_percentage));
 
             $priced[] = [
                 'erp_product_id' => (int) ($product['id'] ?? $productId),
