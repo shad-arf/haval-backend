@@ -20,6 +20,13 @@ class VehicleFiltersTest extends TestCase
         Http::preventStrayRequests();
     }
 
+    public function test_missing_erp_vehicle_column_returns_empty_options(): void
+    {
+        Http::fake(['*' => Http::response(['error' => ['message' => "Unknown column 'ef.car_brand' in 'where clause'"]], 503)]);
+
+        $this->getJson('/api/vehicle-filters')->assertOk()->assertJson(['makes' => [], 'models' => [], 'years' => []]);
+    }
+
     /** @return array<int, array<string, mixed>> */
     private function products(): array
     {

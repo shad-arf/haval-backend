@@ -685,6 +685,13 @@ class DolibarrClient
             ->timeout(max(1, (int) config('dolibarr.timeout')))
             ->get($baseUrl.'/'.ltrim($path, '/'), $query);
 
+        // Older ERP installations have no vehicle fitment fields.
+        if ($response->status() === 503 && $path === 'products'
+            && str_contains($query['sqlfilters'] ?? '', 'ef.car_brand')
+            && str_contains((string) $response->json('error.message'), "Unknown column 'ef.car_brand'")) {
+            return [];
+        }
+
         if (! $response->successful()) {
             throw new DolibarrRequestException($response->status());
         }
